@@ -1,0 +1,391 @@
+================================================================================
+INLOGGIT AB — GUDRUN
+TEKNISK SPECIFIKATION: USAGE LIMITS, API-BUDGET & BACKEND-IMPLEMENTATION
+================================================================================
+Datum: 2026-12-21
+Mottagare: IT / Backend-utveckling
+Berörda moduler: dnsfw/db.py, dnsfw/credits.py, dnsfw/billing.py, dnsfw/core.py,
+                 dnsfw/mailbox_worker.py, ny modul dnsfw/ai_meter.py,
+                 samt frontend-koppling mot account.html / account.js
+
+--------------------------------------------------------------------------------
+1. SAMMANFATTNING & MÅL
+--------------------------------------------------------------------------------
+Gudrun erbjuds i fyra planer (priser i USD exkl. moms, -20% vid årsbetalning):
+
+  - Free:  $0/mån   | Gemini 4 Neon (low)   | 3 website scans/v (12/mån) + 1 h/dag FW & Email
+  - Pro:   $25/mån  | Gemini 4 Neon (medium)| Alla 6 skyddsytor, standard månadskvot
+           ($20/mån vid årsbetalning)
+  - Max:   $80/mån  | Gemini 4 Neon (high)  | Högre kvot, obegränsad FW & Email, valfri top-up
+           ($64/mån vid årsbetalning)
+  - Ultra: $250/mån | Gemini 4 Neon (xhigh) | Högsta kvot, obegränsad FW & Email, valfri top-up
+           ($200/mån vid årsbetalning)
+
+Grundprincip för lönsamhet:
+  - Device firewall och Email Guard (AntiPhish) körs lokalt/på egen server och
+    har $0 i AI API-kostnad per anrop. De drar inte av kundens AI-budget.
+  - Alla AI-anrop (Websites, Apps & code, Cloud, Databases, Plain English, fixar)
+    mäts i backend mot faktiska tokens från Gemini 4 Neon och räknas om till
+    exakt kostnad i mikrodollar (1 USD = 1_000_000 µUSD).
+  - Varje plan har ett hårt månatligt API-kostnadstak i USD.
+  - Mot kunden (i account.js) visas INTE dollar — endast "0–100% of monthly usage"
+    samt antal utförda skanningar/fixar per skyddsyta.
+
+Varför USD-budget i backend i stället för fast antal skanningar?
+  En enkel landningssida kan kosta $0,05 medan en tung kodbas med auto-fix på
+  xhigh kan kosta $1,50+. Med en hård USD-budget per kund garanterar vi att
+  INGEN betalande kund någonsin kan kosta mer än planens tak, oavsett hur stor
+  kodbas eller hur många fixar de kör.
+
+
+--------------------------------------------------------------------------------
+2. GEMINI 4 NEON — API-PRISER & KOSTNAD PER ANROP
+--------------------------------------------------------------------------------
+Modell-ID: gemini-4-neon (via Google GenAI SDK / Vertex AI)
+
+Officiella API-priser:
+  Global endpoint:
+    - Input (okachad):             $3,00  / 1M tokens  (3.00 µUSD / token)
+    - Input (cached):              $0,15  / 1M tokens  (0.15 µUSD / token, -95%)
+    - Output (inkl. thinking!):    $15,00 / 1M tokens  (15.00 µUSD / token)
+    - Batch / Flex API:            $1,50 in / $7,50 ut (-50% för bakgrundsjobb)
+
+  EU regional endpoint på Vertex AI (+10% — REKOMMENDERAD p.g.a. GDPR / EU-North):
+    - Input (okachad):             $3,30  / 1M tokens  (3.30 µUSD / token)
+    - Input (cached):              $0,165 / 1M tokens  (0.165 µUSD / token)
+    - Output (inkl. thinking!):    $16,50 / 1M tokens  (16.50 µUSD / token)
+
+VIKTIGT: Interna resonemangstokens (thoughts_token_count) debiteras till samma
+pris som vanliga output-tokens ($16,50 / 1M i EU). Det är output + thinking som
+driver 75–90% av kostnaden på high och xhigh.
+
+Uppskattad snittkostnad per anrop (EU-priser):
+  - Free  (low, förfiltrerad*): ~4k in / ~1,5k ut+think   -> ~$0,04 / anrop
+    (utan förfiltrering, ~12k rå HTML / ~2,5k ut+think    -> ~$0,08 / anrop)
+  - Pro   (medium):             ~20k in / ~6k ut+think    -> ~$0,17 / anrop
+  - Max   (high):               ~35k in / ~15k ut+think   -> ~$0,36 / anrop
+  - Ultra (xhigh):              ~60k in / ~35k ut+think   -> ~$0,78 / anrop
+
+  *På Free ska SSL-, header-, cookie- och grundkontroller köras deterministiskt
+   i Python lokalt först; bara den kompakta sammanfattningen (~3k–5k tokens)
+   skickas till Neon low för Plain English-rapporten.
+
+
+--------------------------------------------------------------------------------
+3. REKOMMENDERADE GRÄNSER & LÖNSAMHETSKALKYL
+--------------------------------------------------------------------------------
+Alla kalkyler är räknade mot ÅRSPRISET (-20%, lägst marginal) och efter
+Stripe-avgifter (~3,2% + $0,30/transaktion) vid 100% maxat nyttjande:
+
+  Plan   Pris (Mån / År)   API-tak/mån (100%)   max_output   Kvar 100% (År)   Kvar 100% (Mån)
+  --------------------------------------------------------------------------------------------
+  Free   $0 / $0           $0,50 (500_000 µ$)   2 000        -$0,50 (max)     -$0,50 (max)
+  Pro    $25 / $20         $5,00 (5_000_000)    8 000        +$14,34 (72%)    +$18,90 (76%)
+  Max    $80 / $64         $18,00 (18_000_000)  20 000       +$43,93 (69%)    +$59,14 (74%)
+  Ultra  $250 / $200       $60,00 (60_000_000)  40 000       +$133,58 (67%)   +$181,70 (73%)
+
+Noteringar om ekonomin:
+  1. Verklig bruttomarginal i snitt hamnar kring 80–85% eftersom genomsnittskunden
+     normalt bara förbrukar 40–60% av sin månadskvot. Överskottet täcker fast
+     infrastruktur (GCP-server, mejl, support) samt Free-användare.
+  2. En enda Pro-kund (även maxad på årsplan) finansierar ca 30–40 maxande
+     Free-användare (eller 100+ normala Free-användare).
+  3. Rabattkoder (t.ex. STARTUP50 med 50% rabatt): Med taken ovan går vi
+     fortfarande plus på varje betalande kund även vid 50% rabatt på månadspriset
+     (Pro: +$6,80, Max: +$20,42, Ultra: +$60,70 efter Stripe + 100% API-tak).
+
+Extra usage top-up (endast Max & Ultra):
+  - Kunden väljer spending cap i kontot: $25 / $50 / $100 per månad.
+  - Påslag: 2,5x på faktisk API-kostnad (dvs. $25 i kundbetalning ger $10,00 i
+    faktisk Neon API-budget = 10_000_000 µUSD).
+  - Efter Stripe (~$1,10 på $25) ger det ~$13,90 i ren bruttovinst per $25 top-up
+    (~56% marginal även på överförbrukning).
+
+
+--------------------------------------------------------------------------------
+4. VIKTIG ARKITEKTURREGEL: TASK-ROUTING, CACHING & BATCH
+--------------------------------------------------------------------------------
+Eftersom xhigh kostar ~5x mer per anrop än medium skulle en Ultra-kund bara få
+ca 75–85 anrop/mån om ALLA anrop tvingades på xhigh (trots 10x högre pris än Pro).
+
+Rekommenderad routning i backend:
+  - Enkla rutin-skanningar (t.ex. enkel website-hälsokontroll, kort summering):
+      Använd max medium (även på Max/Ultra) eller kör schemalagda kontroller via
+      Gemini Batch/Flex API (50% lägre API-kostnad).
+  - Djup analys, kodbas-granskning, cloud/databas-audit och auto-fix:
+      Använd planens fulla nivå (Pro=medium, Max=high, Ultra=xhigh).
+  - Resultat: Ultra räcker då till 150–250+ åtgärder/mån inom samma $60-tak och
+    upplevs som rejält rymligare än Pro och Max.
+
+Obligatoriska kostnadsoptimeringar:
+  1. Context Caching: Cacha Gudruns systemprompter och säkerhetsregler
+     -> 95% rabatt på återkommande input-tokens ($0,165 / 1M i EU).
+  2. Hårt tak för max_output_tokens per anrop (se tabellen ovan) så en enskild
+     resonemangsloop aldrig kan bränna flera dollar på ett anrop.
+  3. Hårt tak för input-storlek (tecken/tokens) per anrop, t.ex.:
+     Free max 15k input tokens, Pro max 50k, Max max 120k, Ultra max 250k.
+
+
+--------------------------------------------------------------------------------
+5. DATABASSCHEMA (SQLITE — dnsfw/db.py)
+--------------------------------------------------------------------------------
+Spara alltid kostnader som INTEGER i mikrodollar (µUSD).
+Lägg till migrering vid uppstart i dnsfw/db.py:
+
+  -- Nya kolumner på users:
+  ALTER TABLE users ADD COLUMN usage_period TEXT NOT NULL DEFAULT '';
+  ALTER TABLE users ADD COLUMN usage_micro_usd INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN usage_reserved_micro_usd INTEGER NOT NULL DEFAULT 0;
+
+  ALTER TABLE users ADD COLUMN topup_enabled INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN topup_cap_cents INTEGER NOT NULL DEFAULT 2500;
+  ALTER TABLE users ADD COLUMN topup_budget_micro_usd INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN topup_used_micro_usd INTEGER NOT NULL DEFAULT 0;
+
+  -- Free-spärrar (3 website scans/vecka, 12/mån + 1 h/dag FW & Email):
+  ALTER TABLE users ADD COLUMN free_week_key TEXT NOT NULL DEFAULT '';
+  ALTER TABLE users ADD COLUMN free_week_scans INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN free_month_scans INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE users ADD COLUMN free_day_key TEXT NOT NULL DEFAULT '';
+  ALTER TABLE users ADD COLUMN free_day_seconds INTEGER NOT NULL DEFAULT 0;
+
+  -- Detaljerad logg per AI-anrop (för kontosida + admin-uppföljning):
+  CREATE TABLE IF NOT EXISTS ai_usage_log (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id         INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      period          TEXT NOT NULL,
+      area            TEXT NOT NULL,      -- 'websites' | 'apps' | 'cloud' | 'databases'
+      action          TEXT NOT NULL,      -- 'scan' | 'fix'
+      model           TEXT NOT NULL,
+      thinking_level  TEXT NOT NULL,
+      input_tokens    INTEGER NOT NULL,
+      cached_tokens   INTEGER NOT NULL,
+      output_tokens   INTEGER NOT NULL,
+      thoughts_tokens INTEGER NOT NULL,
+      cost_micro_usd  INTEGER NOT NULL,
+      created_at      REAL NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS ix_ai_usage_user ON ai_usage_log(user_id, period);
+
+
+--------------------------------------------------------------------------------
+6. BACKEND-FLÖDE: RESERVE -> CALL -> SETTLE (dnsfw/ai_meter.py & credits.py)
+--------------------------------------------------------------------------------
+För att förhindra race conditions (t.ex. att en användare triggar 10 parallella
+skanningar samtidigt och går över 100%) MÅSTE alla AI-anrop gå genom en enda
+wrapper med 3 steg:
+
+  STEG 1 — RESERVE (atomiskt i SQLite via `with db.tx() as con:`, BEGIN IMMEDIATE)
+    a) Hämta användare och nollställ periodräknare om månad/vecka slagit om.
+       (På sikt: nollställ gärna på kundens Stripe-period via sub_renews;
+       initialt fungerar kalendermånad YYYY-MM + ISO-vecka YYYY-Www.)
+    b) Om plan == 'free':
+         - Kontrollera att area == 'websites' (övriga AI-ytor kräver Pro+).
+         - Kontrollera free_week_scans < 3 OCH free_month_scans < 12.
+    c) Beräkna total tillåten API-budget:
+         allowed = cfg["budget_micro_usd"]
+         om cfg["topup_allowed"] och user["topup_enabled"]:
+             allowed += user["topup_budget_micro_usd"]  # redan betald top-up
+             (eller trigga auto-reload av nytt $25-paket upp till topup_cap_cents)
+    d) Om usage_micro_usd + usage_reserved_micro_usd + cfg["reserve_micro_usd"] > allowed:
+         -> Kasta QuotaExceeded (API svarar HTTP 402 med code="quota_exceeded").
+    e) Annars: addera cfg["reserve_micro_usd"] till usage_reserved_micro_usd
+       (och om Free: räkna upp free_week_scans / free_month_scans) i samma transaktion.
+
+  STEG 2 — CALL GEMINI 4 NEON
+    Anropa `gemini-4-neon` med:
+      - `thinking_level` från plan/task-router (`low`, `medium`, `high`, `xhigh`)
+      - `max_output_tokens` från planens hårda tak
+    Om API-anropet kastar exception:
+      -> Släpp reservationen (`usage_reserved_micro_usd -= reserve` och ev. rulla
+         tillbaka Free scan-räknaren) så kunden aldrig debiteras för kraschade anrop.
+
+  STEG 3 — SETTLE (efter lyckat svar)
+    Läs `response.usage_metadata`:
+      prompt_t   = meta.prompt_token_count or 0
+      cached_t   = meta.cached_content_token_count or 0
+      uncached_t = max(0, prompt_t - cached_t)
+      cand_t     = meta.candidates_token_count or 0
+      thought_t  = meta.thoughts_token_count or 0
+
+      cost_micro_usd = round(
+          uncached_t * 3.30
+          + cached_t * 0.165
+          + (cand_t + thought_t) * 16.50
+      )
+
+    I `with db.tx() as con:`:
+      - Minska `usage_reserved_micro_usd` med `reserve` (minst 0).
+      - Öka `usage_micro_usd` med `cost_micro_usd`.
+      - Om `usage_micro_usd > cfg["budget_micro_usd"]`, uppdatera `topup_used_micro_usd`
+        med överskjutande belopp.
+      - Skriv rad i `ai_usage_log`.
+
+Referensimplementation (Python):
+
+```python
+PRICE_INPUT_PER_TOKEN  = 3.30    # EU Vertex AI (µUSD/token)
+PRICE_CACHED_PER_TOKEN = 0.165
+PRICE_OUTPUT_PER_TOKEN = 16.50
+TOPUP_MARKUP           = 2.5
+
+PLANS = {
+    "free": {
+        "thinking_level": "low",
+        "max_output_tokens": 2_000,
+        "max_input_tokens": 15_000,
+        "budget_micro_usd": 500_000,      # $0.50
+        "reserve_micro_usd": 80_000,      # $0.08
+        "weekly_scans": 3,
+        "monthly_scans": 12,
+        "daily_shield_seconds": 3600,     # 1 h/dag FW + Email Guard
+        "topup_allowed": False,
+        "max_devices": 1,
+        "max_mailboxes": 1,
+    },
+    "pro": {
+        "thinking_level": "medium",
+        "max_output_tokens": 8_000,
+        "max_input_tokens": 50_000,
+        "budget_micro_usd": 5_000_000,    # $5.00
+        "reserve_micro_usd": 250_000,     # $0.25
+        "topup_allowed": False,
+        "max_devices": 2,
+        "max_mailboxes": 2,
+    },
+    "max": {
+        "thinking_level": "high",
+        "max_output_tokens": 20_000,
+        "max_input_tokens": 120_000,
+        "budget_micro_usd": 18_000_000,   # $18.00
+        "reserve_micro_usd": 500_000,     # $0.50
+        "topup_allowed": True,
+        "max_devices": None,              # Unlimited
+        "max_mailboxes": None,            # Unlimited
+    },
+    "ultra": {
+        "thinking_level": "xhigh",
+        "max_output_tokens": 40_000,
+        "max_input_tokens": 250_000,
+        "budget_micro_usd": 60_000_000,   # $60.00
+        "reserve_micro_usd": 1_200_000,   # $1.20
+        "topup_allowed": True,
+        "max_devices": None,              # Unlimited
+        "max_mailboxes": None,            # Unlimited
+    },
+}
+```
+
+
+--------------------------------------------------------------------------------
+7. API-SVAR TILL FRONTEND (/api/v1/usage -> account.js)
+--------------------------------------------------------------------------------
+Frontend visar bara procent och aktivitetsräknare — exponera ALDRIG råa
+API-dollar i JSON-svaret. Exempel på kontrakt för `GET /api/v1/usage`:
+
+```json
+{
+  "plan": "max",
+  "period": "2026-12",
+  "used_pct": 42,
+  "over_base_quota": false,
+  "free": {
+    "weekly_scans_used": 0,
+    "weekly_scans_limit": 3,
+    "monthly_scans_used": 0,
+    "monthly_scans_limit": 12,
+    "daily_minutes_used": 0,
+    "daily_minutes_limit": 60
+  },
+  "topup": {
+    "allowed": true,
+    "enabled": true,
+    "cap_usd": 25,
+    "spent_usd": 0.0
+  },
+  "areas": {
+    "websites":  { "scans": 12, "fixes": 2 },
+    "apps":      { "checks": 14, "fixes": 1 },
+    "cloud":     { "checks": 4 },
+    "databases": { "checks": 3 },
+    "email":     { "unlimited": true, "held": 5 },
+    "firewall":  { "unlimited": true, "active": true }
+  }
+}
+```
+
+Beräkning av `used_pct`:
+  `used_pct = min(100, round((usage_micro_usd / cfg["budget_micro_usd"]) * 100))`
+  Vid top-up: `spent_usd = round((topup_used_micro_usd * TOPUP_MARKUP) / 1_000_000, 2)`
+
+
+--------------------------------------------------------------------------------
+8. STRIPE-UPPDATERING & TOP-UP-DEBITERING (dnsfw/billing.py)
+--------------------------------------------------------------------------------
+1. Uppdatera miljövariabler i `.env` (ersätter gamla pro/business):
+     DNSFW_STRIPE_PRICE_PRO_MONTHLY=price_...
+     DNSFW_STRIPE_PRICE_PRO_YEARLY=price_...
+     DNSFW_STRIPE_PRICE_MAX_MONTHLY=price_...
+     DNSFW_STRIPE_PRICE_MAX_YEARLY=price_...
+     DNSFW_STRIPE_PRICE_ULTRA_MONTHLY=price_...
+     DNSFW_STRIPE_PRICE_ULTRA_YEARLY=price_...
+
+   Mappa alla sex i `billing.plan_for_price()` till `"pro"`, `"max"` eller `"ultra"`.
+   Hantera planbyte (t.ex. uppgradering Pro -> Max mitt i månaden) via Stripe
+   webhook (`customer.subscription.updated`) utan att nollställa `usage_micro_usd`
+   (kunden får direkt tillgång till det nya högre taket minus vad de redan använt).
+
+2. Rekommenderad lösning för Extra usage top-up (Max & Ultra):
+   **Auto-reload i förbetalda block (rekommenderas vid lansering):**
+   - När en kund med `topup_enabled = 1` når 95–100% av grundbudgeten och fortfarande
+     har utrymme kvar under `topup_cap_cents` ($25 / $50 / $100):
+     1. Skapa en off-session debitering på t.ex. $10 eller $25 via Stripe på
+        kundens sparade betalmetod (med idempotency-key så dubbeldebitering
+        aldrig kan ske).
+     2. Först när betalningen lyckas (`succeeded`): lägg till
+        `int((amount_cents * 10_000) / 2.5)` i `topup_budget_micro_usd`
+        ($25 debitering -> +10_000_000 µUSD = $10,00 i API-budget).
+     3. Om kortet nekas: pausa AI-anrop och skicka notis/mejl om betalningsfel.
+   - Fördel: 0 kr i kreditrisk — ni betalar aldrig Google-API för kunder vars kort
+     senare fallerar.
+   - Alternativ senare: Stripe Billing Meters (efterskottsdebitering på nästa faktura),
+     men kräver aktiv spärr mot obetalda fakturor.
+
+
+--------------------------------------------------------------------------------
+9. 1 TIMME/DAG FIREWALL & EMAIL GUARD PÅ FREE (KOSTAR $0 I API)
+--------------------------------------------------------------------------------
+Eftersom Firewall och Email Guard inte anropar Neon API hanteras begränsningen
+på Free helt lokalt i er befintliga server:
+
+  - Device firewall (dnsfw/core.py):
+    Spåra aktiv tid i `free_day_seconds` (nollställs när UTC-datum `free_day_key`
+    slår om). Varje 5-minutersfönster där en Free-enhet skickar DNS-frågor (eller
+    har skyddet påslaget) lägger på 300 sek. När `free_day_seconds >= 3600`
+    släpper DNS-servern igenom frågorna ofiltrerat (fail-open) och returnerar
+    status `"daily_limit_reached"` till Gudrun Desktop-appen.
+
+  - Email Guard (dnsfw/mailbox_worker.py):
+    På Free pollar workern bara inkorgen under kundens aktiva 60-minutersfönster
+    per dygn. På Pro gäller standardgräns (t.ex. max 2 inkorgar / 2 enheter),
+    och på Max/Ultra körs både Firewall och Email Guard utan tak (Unlimited).
+
+
+--------------------------------------------------------------------------------
+10. ABUSE-SKYDD & CHECKLISTA FÖRE LANSERING
+--------------------------------------------------------------------------------
+[ ] Blockera engångsmejl (disposable email domains) vid Free-registrering.
+[ ] Kräv verifierad e-post innan första AI-skanningen tillåts.
+[ ] Max 1 domän på Free + IP-baserad rate-limit på kontoregistrering & skanningar.
+[ ] Lägg till hård input-token-gräns före varje API-anrop (klipp/sammanfatta stora
+    sidor eller filer innan de skickas till modellen).
+[ ] Aktivera Context Caching för systemprompter i Google GenAI / Vertex AI.
+[ ] Lägg till en admin-vy i /admin som visar verklig API-kostnad (`SUM(cost_micro_usd)`)
+    per kund och plan jämfört med intäkt, samt ett kostnadslarm i Google Cloud Billing.
+[ ] Lägg till enhets- och integrationstester för:
+    - Parallella anrop nära 100% (verifiera att reservation stoppar övertrassering)
+    - Kraschat API-anrop (verifiera att reservation släpps korrekt)
+    - Månads- och veckoskifte (nollställning av kvot)
+    - Free 3/vecka + 12/mån + 60 min/dag
+    - Top-up cap-gräns (stoppar exakt vid vald spending cap)
+================================================================================
